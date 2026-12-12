@@ -1,16 +1,22 @@
 """Audiveris CLI integration, isolated from the web and music model layers."""
 
 from pathlib import Path
+import logging
+import time
 import os
 import signal
 import subprocess
 import re
 
 from app.core.config import Settings
+from app.music.recognition import progress
 from app.music.recognition.errors import RecognitionError
 from app.music.recognition.mxl import read_mxl
 from app.music.recognition.profiles import ProfileOptions, resolve_profile
 from app.music.recognition.result import ProviderOutput, RecognitionIssue
+
+
+logger = logging.getLogger("uvicorn.error")
 
 
 class AudiverisProvider:
@@ -50,6 +56,32 @@ class AudiverisProvider:
             )
         return directory.resolve()
 
+    def _wait(self, process, output_directory: Path) -> int:
+        """Wait for Audiveris, reporting progress from its step log."""
+        if not progress.active():
+            return process.wait(timeout=self.config.recognition_timeout_seconds)
+        deadline = time.monotonic() + self.config.recognition_timeout_seconds
+        steps = progress.AUDIVERIS_STEPS
+        while True:
+            try:
+                return process.wait(timeout=min(1.0, max(0.01, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    raise
+            try:
+                seen = -1
+                for log in output_directory.glob("*.log"):
+                    with log.open("rb") as handle:
+                        handle.seek(max(0, log.stat().st_size - 65536))
+                        for line in handle.read().decode("utf-8", "replace").splitlines():
+                            step = line.rsplit("| ", 1)[-1].strip()
+                            if "StepMonitoring" in line and step in steps:
+                                seen = max(seen, steps.index(step))
+                if seen >= 0:
+                    progress.report(5 + 85 * (seen + 1) // len(steps), f"Step {seen + 1}/{len(steps)}: {steps[seen]}", seen)
+            except OSError:
+                pass
+
     def build_command(self, source: Path, output_directory: Path, options: ProfileOptions) -> list[str]:
         command = [
             self.config.audiveris_executable, "-batch", "-transcribe", "-export", "-save",
@@ -83,7 +115,7 @@ class AudiverisProvider:
                 "Recognition is unavailable. Configure an installed Audiveris executable.", 503
             ) from error
         try:
-            code = process.wait(timeout=self.config.recognition_timeout_seconds)
+            code = self._wait(process, output_directory)
         except subprocess.TimeoutExpired as error:
             # Terminate the launcher and JVM together before cleaning their workspace.
             try:
@@ -92,8 +124,10 @@ class AudiverisProvider:
                 pass
             process.wait()
             raise RecognitionError("Recognition timed out. Try fewer pages or a clearer scan.", 504) from error
+        progress.report(92, "Reading and validating the score", len(progress.AUDIVERIS_STEPS))
         warnings = self._log_diagnostics(output_directory, source.parent / "runtime")
         if code != 0:
+            self._log_failure(f"Audiveris exited with code {code}", source.parent, output_directory)
             raise RecognitionError("Recognition failed. Try a clearer sheet-music scan.", 502, (
                 RecognitionIssue("provider_failed", "Audiveris did not complete recognition.", "error",
                                  details={"exit_code": code}),
@@ -103,6 +137,7 @@ class AudiverisProvider:
             if path.suffix.lower() in (".mxl", ".musicxml", ".xml") and not path.is_dir()
         ]
         if len(scores) != 1:
+            self._log_failure(f"Audiveris produced {len(scores)} score files", source.parent, output_directory)
             raise RecognitionError(
                 "Recognition must produce one score. Import each movement separately.", 502
             )
@@ -130,6 +165,15 @@ class AudiverisProvider:
             )
         except OSError as error:
             raise RecognitionError("Recognition produced an unreadable score.", 502) from error
+
+    @staticmethod
+    def _log_failure(reason: str, workspace: Path, output_directory: Path) -> None:
+        # ponytail: Audiveris stdout/stderr stay discarded; only the tail of its own *.log files is surfaced (4 KB).
+        tails = []
+        for path in sorted(workspace.rglob("*.log"))[:4]:
+            tails.append(f"--- {path.name} ---\n" + path.read_bytes()[-4096:].decode("utf-8", "replace"))
+        logger.error("Recognition failed: %s; outputs=%s\n%s", reason,
+                     sorted(p.name for p in output_directory.rglob("*") if p.is_file())[:10], "\n".join(tails))
 
     def _analyze(self, source, directory, options, environment):
         """Opt-in pre-rhythm evidence only. Never export from this analysis."""
@@ -224,6 +268,11 @@ class AudiverisProvider:
             if remaining == 0:
                 break
         lowered = log.lower()
+        if "too low interline" in lowered:
+            raise RecognitionError(
+                "The image resolution is too low to read the staves. Use a scan of at least 300 DPI.", 422,
+                (RecognitionIssue("low_resolution", "Staff interline is too small for recognition.", "error"),),
+            )
         if any(value in lowered for value in (
             "no language is available", "could not initialize tessbaseapi", "tesseract data could not be found",
             "error in loading local ocr languages", "error opening data file", "failed loading language",
